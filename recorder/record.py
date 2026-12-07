@@ -2,11 +2,9 @@
 """Record two WAMs and a camera to one demonstration directory."""
 
 import argparse
-from bisect import bisect_left
 import csv
 from datetime import datetime, timezone
 import ipaddress
-import json
 import math
 import os
 from pathlib import Path
@@ -23,6 +21,7 @@ import time
 from uuid import uuid4
 
 import wam_packet
+from alignment import write_alignment
 
 
 FLIR_FRAME_HEADER = struct.Struct("<QII")
@@ -115,15 +114,6 @@ class Camera:
             self.thread.join(timeout=1)
 
 
-def nearest_index(stamps, target):
-    index = bisect_left(stamps, target)
-    if index == 0:
-        return index
-    if index == len(stamps) or target - stamps[index - 1] <= stamps[index] - target:
-        return index - 1
-    return index
-
-
 def timing(stamps):
     return {
         "samples": len(stamps),
@@ -169,24 +159,7 @@ class Episode:
     def save(self, args, sender, drops, stop_ns):
         if len(self.state_times) < 2 or len(self.frame_times) < 2:
             raise ValueError("capture at least two camera frames and two state packets")
-        limit_ns = round(args.max_skew_ms * 1e6)
-        matches = []
-        for t_ns in self.frame_times:
-            index = nearest_index(self.state_times, t_ns)
-            skew = self.state_times[index] - t_ns
-            matches.append((index, skew) if abs(skew) <= limit_ns else (None, None))
-        skews = [abs(skew) for _, skew in matches if skew is not None]
-        if not skews:
-            raise ValueError("no camera frames matched the state stream within the skew limit")
-
-        with (self.path / "frame_state.csv").open("w", newline="") as out:
-            writer = csv.writer(out)
-            writer.writerow(("frame_row", "state_row", "state_minus_frame_ns"))
-            for frame_row, (index, skew) in enumerate(matches):
-                writer.writerow((frame_row, index, skew))
-
         metadata = {
-            "format_version": 1,
             "task": args.task,
             "started_utc": self.started_utc.isoformat(),
             "duration_ns": stop_ns - self.start_ns,
@@ -204,18 +177,16 @@ class Episode:
                 "device": args.camera,
                 "backend": getattr(args, "camera_backend", "v4l2"),
                 "queue_drops_observed": drops - self.camera_drops_at_start,
-                "matched_frames": len(skews),
-                "max_match_skew_ns": max(skews),
-                "match_limit_ns": limit_ns,
+                "match_limit_ns": round(args.max_skew_ms * 1e6),
             },
         }
-        (self.path / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        matched = write_alignment(self.path, self.frame_times, self.state_times, metadata)
         self.close()
         destination = self.path.with_name(self.name)
         self.path.rename(destination)
         print(
             f"Saved {destination} with {len(self.state_times)} state samples, "
-            f"{len(self.frame_times)} images, {len(skews)} matched",
+            f"{len(self.frame_times)} images, {matched} matched",
             flush=True,
         )
 
@@ -320,7 +291,8 @@ def main():
     parser.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1", help="local IPv4 address")
     parser.add_argument("--port", type=int, default=6554, help="network.telemetry_port in teleop_config.yaml")
     parser.add_argument("--sender", type=ipaddress.IPv4Address, help="expected telemetry sender IPv4 address")
-    parser.add_argument("--max-skew-ms", type=float, default=20.0, help="maximum difference for a camera/state match")
+    parser.add_argument("--max-skew-ms", type=float, default=20.0,
+                        help="maximum age of a state sample matched to a camera frame")
     args = parser.parse_args()
     if args.camera is None:
         args.camera = "auto" if args.camera_backend == "flir" else "/dev/video0"

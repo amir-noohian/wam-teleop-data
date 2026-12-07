@@ -49,7 +49,13 @@ python3 recorder/record.py --task pick_and_place --camera-backend flir --camera 
 
 Use `./build/flir_capture --list` to find the serial if several FLIR cameras are connected. For V4L2, use `--camera-backend v4l2 --camera /dev/video0`.
 
-With both arms linked and both streams live, press **`r` + Enter** in the recorder to start. Use `s` to save, `d` to discard, and `q` to quit. Saved episodes in `episodes/` contain robot and gripper state, camera images, and a frame-to-state index. Timestamps are nanoseconds from episode start.
+With both arms linked and both streams live, press **`r` + Enter** in the recorder to start. Use `s` to save, `d` to discard, and `q` to quit. Saved episodes in `episodes/` use timestamps in nanoseconds from episode start.
+
+- `state.csv` stores robot and gripper samples. `frames.csv` stores camera timestamps and paths to the JPEGs in `images/`.
+- `timeline.csv` has one row for each timestamp in either stream. `frame_row` and `state_row` give the latest observations at or before that timestamp as zero-based row indices. A stream's index stays blank until its first observation, then carries forward until the next update. For an arbitrary time, use the last timeline row at or before it.
+- `frame_state.csv` gives the latest state at or before each camera frame. Its signed `state_minus_frame_ns` is zero or negative. The match is blank if state has yet to arrive or is older than `--max-skew-ms` (20 ms by default). The full timeline carries the last observation through gaps, so use the original timestamps to measure its age.
+
+Regenerate the alignment files and match statistics for an older episode with `python3 recorder/alignment.py episodes/<episode>`.
 
 - **Saved episode** — run `python3 visualizer/view.py` and open [localhost:8766](http://127.0.0.1:8766). Pass an episode directory to select a capture.
 - **Live camera** — run `python3 recorder/preview.py` and open [localhost:8765](http://127.0.0.1:8765).

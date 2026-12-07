@@ -14,18 +14,16 @@ let lastPaint;
 const seconds = (value) => value.toFixed(2) + " s";
 const readable = (value, precision = 3) => value == null ? "—" : value.toFixed(precision);
 
-function nearestFrame(time) {
+function latestFrameAt(time) {
   const times = episode.frameTime;
   let low = 0;
   let high = times.length;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (times[middle] < time) low = middle + 1;
+    if (times[middle] <= time) low = middle + 1;
     else high = middle;
   }
-  if (low === 0) return 0;
-  if (low === times.length || time - times[low - 1] <= times[low] - time) return low - 1;
-  return low;
+  return low - 1;
 }
 
 function armSeries() {
@@ -143,9 +141,8 @@ function showReadings() {
     element("gripperValues").textContent = "—";
     return;
   }
-  const [row, skew] = match;
-  const sign = skew > 0 ? "+" : "";
-  element("alignment").textContent = "State offset " + sign + skew.toFixed(2) + " ms";
+  const [row, age] = match;
+  element("alignment").textContent = "State age " + age.toFixed(2) + " ms";
   const [leader, follower] = armSeries();
   const units = element("signal").value === "jp" ? " rad" : " rad/s";
   element("armValues").textContent = "Leader " + readable(leader[row]) + units +
@@ -189,7 +186,7 @@ function tick(now) {
     return;
   }
   if (now - lastPaint >= 65) {
-    const frame = nearestFrame(target);
+    const frame = latestFrameAt(target);
     if (frame !== frameIndex) showFrame(frame);
     lastPaint = now;
   }
@@ -262,7 +259,8 @@ async function start() {
       const canvas = element(id);
       const fraction = (event.clientX - canvas.getBoundingClientRect().left - plot.left) /
         (canvas.clientWidth - plot.left - plot.right);
-      chooseFrame(nearestFrame(fraction * episode.duration));
+      const frame = latestFrameAt(fraction * episode.duration);
+      if (frame >= 0) chooseFrame(frame);
     });
   }
   new ResizeObserver(redraw).observe(element("arms"));

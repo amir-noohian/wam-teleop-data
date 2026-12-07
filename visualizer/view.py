@@ -10,9 +10,13 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from recorder.alignment import frame_matches
 
 
 def number(value):
@@ -37,7 +41,7 @@ class Episode:
         state_time = []
         with (directory / "state.csv").open(newline="") as source:
             for row in csv.DictReader(source):
-                state_time.append(int(row["t_ns"]) / 1e9)
+                state_time.append(int(row["t_ns"]))
                 for column in columns:
                     state[column].append(number(row.get(column)))
 
@@ -45,32 +49,27 @@ class Episode:
         self.images = []
         with (directory / "frames.csv").open(newline="") as source:
             for row in csv.DictReader(source):
-                frame_time.append(int(row["t_ns"]) / 1e9)
+                frame_time.append(int(row["t_ns"]))
                 image = (directory / row["image"]).resolve()
                 image.relative_to(directory)
                 self.images.append(image)
         if not frame_time or not state_time:
             raise ValueError("episode needs at least one frame and one state sample")
 
-        matches = [None] * len(frame_time)
-        with (directory / "frame_state.csv").open(newline="") as source:
-            for row in csv.DictReader(source):
-                if not row["state_row"]:
-                    continue
-                frame_index = int(row["frame_row"])
-                state_index = int(row["state_row"])
-                if 0 <= frame_index < len(matches) and 0 <= state_index < len(state_time):
-                    matches[frame_index] = [state_index, int(row["state_minus_frame_ns"]) / 1e6]
+        matches = [
+            None if index is None else [index, -offset / 1e6]
+            for index, offset in frame_matches(frame_time, state_time, metadata["camera"]["match_limit_ns"])
+        ]
 
         self.payload = json.dumps({
             "name": directory.name,
             "task": metadata.get("task", directory.name),
-            "duration": max(metadata.get("duration_ns", 0) / 1e9, frame_time[-1], state_time[-1]),
-            "stateTime": state_time,
-            "frameTime": frame_time,
+            "duration": max(metadata.get("duration_ns", 0), frame_time[-1], state_time[-1]) / 1e9,
+            "stateTime": [stamp / 1e9 for stamp in state_time],
+            "frameTime": [stamp / 1e9 for stamp in frame_time],
             "state": state,
             "matches": matches,
-            "maxSkew": max((abs(match[1]) for match in matches if match is not None), default=None),
+            "maxSkew": max((match[1] for match in matches if match is not None), default=None),
             "matchedCount": sum(match is not None for match in matches),
         }, separators=(",", ":"), allow_nan=False).encode()
         self.compressed = gzip.compress(self.payload, compresslevel=4)
