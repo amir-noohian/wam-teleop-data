@@ -1,0 +1,34 @@
+network:
+  leader_host: "127.0.0.1"
+  follower_host: "127.0.0.1"
+  # ports are from the perspective of the leader host
+  teleop_send: 5555
+  teleop_recv: 5554
+  # Follower state for the recorder. Set the port to 0 to disable.
+  telemetry_host: "127.0.0.1"
+  telemetry_port: 6554
+
+sync_mapping:
+  scales:  [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  offsets: [0, 0.0,  0.0,  0.0, 0, 0, 0]
+
+leader:
+  sync_pos: [0.0, -1.7, 0.0, 2.97, 0.0, 0.0, 0.0] 
+  vertical: false
+
+follower:
+  sync_pos: [0.0, -1.7, 0.0, 2.97, 0.0, 0.0, 0.0] 
+  vertical: false
+
+gripper:
+  usable: true
+  driver: robotiq
+  joystick: "/dev/input/js0"
+  # SLAX USB serial adapter for the follower's Robotiq.
+  device: "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
+  baud: 115200
+  slave_id: 9
+  open_position: 0
+  close_position: 255
+  speed: 64
+  force: 32

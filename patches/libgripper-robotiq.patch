@@ -1,0 +1,126 @@
+diff --git a/libgripper/include/gripper/robotiq/modbus_client.h b/libgripper/include/gripper/robotiq/modbus_client.h
+index 4bee0f9..07aa1b7 100644
+--- a/libgripper/include/gripper/robotiq/modbus_client.h
++++ b/libgripper/include/gripper/robotiq/modbus_client.h
+@@ -30,8 +30,12 @@ class RobotiqModbusClient {
+     bool writeRegisters(uint16_t start_address, const std::vector<uint16_t>& registers);
+     boost::optional<std::vector<uint16_t>>
+     readHoldingRegisters(uint16_t start_address, uint16_t register_count, int timeout_ms = 200);
++    boost::optional<std::vector<uint16_t>>
++    readInputRegisters(uint16_t start_address, uint16_t register_count, int timeout_ms = 200);
+ 
+   private:
++    boost::optional<std::vector<uint16_t>>
++    readRegisters(uint8_t function, uint16_t start_address, uint16_t register_count, int timeout_ms);
+     bool transact(
+         const std::vector<uint8_t>& request,
+         size_t expected_response_size,
+diff --git a/libgripper/include/gripper/robotiq/robotiq_gripper.h b/libgripper/include/gripper/robotiq/robotiq_gripper.h
+index cd87ea7..241301f 100644
+--- a/libgripper/include/gripper/robotiq/robotiq_gripper.h
++++ b/libgripper/include/gripper/robotiq/robotiq_gripper.h
+@@ -39,6 +39,7 @@ class RobotiqGripper {
+     bool isConnected() const;
+ 
+     bool activate(bool auto_release = false, double default_speed = 0.3, double default_force = 0.5);
++    bool requestActivation(double speed = 0.3, double force = 0.5);
+     bool reset();
+     bool stop();
+ 
+diff --git a/libgripper/src/robotiq/modbus_client.cpp b/libgripper/src/robotiq/modbus_client.cpp
+index 0ab23af..05de69f 100644
+--- a/libgripper/src/robotiq/modbus_client.cpp
++++ b/libgripper/src/robotiq/modbus_client.cpp
+@@ -8,6 +8,7 @@ namespace robotiq {
+ 
+ namespace {
+ constexpr uint8_t kFunctionReadHoldingRegisters = 0x03;
++constexpr uint8_t kFunctionReadInputRegisters = 0x04;
+ constexpr uint8_t kFunctionWriteMultipleRegisters = 0x10;
+ 
+ uint8_t hi(uint16_t value) {
+@@ -82,9 +83,19 @@ bool RobotiqModbusClient::writeRegisters(uint16_t start_address, const std::vect
+ }
+ 
+ boost::optional<std::vector<uint16_t>> RobotiqModbusClient::readHoldingRegisters(
+-    uint16_t start_address,
+-    uint16_t register_count,
+-    int timeout_ms
++    uint16_t start_address, uint16_t register_count, int timeout_ms
++) {
++    return readRegisters(kFunctionReadHoldingRegisters, start_address, register_count, timeout_ms);
++}
++
++boost::optional<std::vector<uint16_t>> RobotiqModbusClient::readInputRegisters(
++    uint16_t start_address, uint16_t register_count, int timeout_ms
++) {
++    return readRegisters(kFunctionReadInputRegisters, start_address, register_count, timeout_ms);
++}
++
++boost::optional<std::vector<uint16_t>> RobotiqModbusClient::readRegisters(
++    uint8_t function, uint16_t start_address, uint16_t register_count, int timeout_ms
+ ) {
+     if (register_count == 0)
+         return std::vector<uint16_t>{};
+@@ -92,7 +103,7 @@ boost::optional<std::vector<uint16_t>> RobotiqModbusClient::readHoldingRegisters
+     std::vector<uint8_t> request;
+     request.reserve(8);
+     request.push_back(slave_id_);
+-    request.push_back(kFunctionReadHoldingRegisters);
++    request.push_back(function);
+     request.push_back(hi(start_address));
+     request.push_back(lo(start_address));
+     request.push_back(hi(register_count));
+@@ -109,12 +120,12 @@ boost::optional<std::vector<uint16_t>> RobotiqModbusClient::readHoldingRegisters
+         return boost::optional<std::vector<uint16_t>>{};
+     }
+ 
+-    if (response[1] == (kFunctionReadHoldingRegisters | 0x80)) {
++    if (response[1] == (function | 0x80)) {
+         std::cerr << "[Robotiq] Modbus exception code: " << static_cast<int>(response[2]) << "\n";
+         return boost::optional<std::vector<uint16_t>>{};
+     }
+ 
+-    if (response[1] != kFunctionReadHoldingRegisters) {
++    if (response[1] != function) {
+         std::cerr << "[Robotiq] Unexpected function code in response: " << static_cast<int>(response[1]) << "\n";
+         return boost::optional<std::vector<uint16_t>>{};
+     }
+diff --git a/libgripper/src/robotiq/robotiq_gripper.cpp b/libgripper/src/robotiq/robotiq_gripper.cpp
+index 3fd38d2..fcab874 100644
+--- a/libgripper/src/robotiq/robotiq_gripper.cpp
++++ b/libgripper/src/robotiq/robotiq_gripper.cpp
+@@ -96,6 +96,11 @@ bool RobotiqGripper::activate(bool auto_release, double default_speed, double de
+     return true;
+ }
+ 
++bool RobotiqGripper::requestActivation(double speed, double force) {
++    return sendCommand(1, 0, 0, rawFromWidth(kRobotiqMaxWidthMm),
++                       normalizedToByte(speed), normalizedToByte(force));
++}
++
+ bool RobotiqGripper::reset() {
+     if (!isConnected())
+         return false;
+@@ -222,8 +227,11 @@ bool RobotiqGripper::sendCommand(
+         static_cast<uint16_t>((speed << 8) | force)         // speed | force
+     };
+ 
+-    if (!client_->writeRegisters(kCommandRegisterBase, registers))
++    if (!client_->writeRegisters(kCommandRegisterBase, registers)) {
++        // A lost acknowledgment does not guarantee the gripper ignored the command.
++        last_command_valid_ = false;
+         return false;
++    }
+ 
+     last_command_ = command;
+     last_command_valid_ = true;
+@@ -234,7 +242,7 @@ boost::optional<std::vector<uint16_t>> RobotiqGripper::readStatusRegisters() con
+     std::lock_guard<std::mutex> lock(command_mutex_);
+     if (!client_ || !client_->isConnected())
+         return boost::optional<std::vector<uint16_t>>{};
+-    return client_->readHoldingRegisters(kStatusRegisterBase, 3);
++    return client_->readInputRegisters(kStatusRegisterBase, 3, 50);
+ }
+ 
+ } // namespace robotiq
