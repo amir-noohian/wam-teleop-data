@@ -88,4 +88,4 @@ Python sends at most 100 targets per second by default (`--rate`). At each WAM c
 
 The follower enforces the position, rate, tracking error and command timeout settings in `teleop_config.yaml`. The configured joint bounds start from table 6 of the WAM manual. [Barrett WAM User's Manual](https://web.barrett.com/support/WAM_Documentation/WAM_UserManual_AH-00.pdf#page=65)
 
-Teleop is based on [wam_teleop](https://github.com/sergey-khl/wam_teleop/tree/2fc87b67a873cb5619df3b1ec89c8251f2ace116).
+Teleop is based on [amir-noohian/wam-teleop](https://github.com/amir-noohian/wam-teleop).
