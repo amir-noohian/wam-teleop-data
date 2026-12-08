@@ -60,10 +60,10 @@ def write_alignment(directory, frame_times, state_times, metadata):
     return len(ages)
 
 
-def read_timestamps(path):
+def read_timestamps(path, *, allow_empty=False):
     with path.open(newline="") as source:
         stamps = [int(row["t_ns"]) for row in csv.DictReader(source)]
-    if not stamps or any(a > b for a, b in zip(stamps, stamps[1:])):
+    if (not stamps and not allow_empty) or any(a > b for a, b in zip(stamps, stamps[1:])):
         raise ValueError(f"{path} needs at least one timestamp in nondecreasing order")
     return stamps
 
@@ -76,12 +76,16 @@ def main():
         metadata = json.loads((args.episode / "metadata.json").read_text())
         if metadata["format_version"] not in (1, FORMAT_VERSION):
             raise ValueError("unsupported episode format version")
-        frame_times = read_timestamps(args.episode / "frames.csv")
+        camera_enabled = metadata["camera"].get("enabled", True)
+        frame_times = read_timestamps(args.episode / "frames.csv", allow_empty=not camera_enabled)
         state_times = read_timestamps(args.episode / "state.csv")
         matched = write_alignment(args.episode, frame_times, state_times, metadata)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Could not align episode: {error}\n")
-    print(f"Aligned {args.episode} with {matched}/{len(frame_times)} camera frames matched.")
+    if camera_enabled:
+        print(f"Aligned {args.episode} with {matched}/{len(frame_times)} camera frames matched.")
+    else:
+        print(f"Indexed {len(state_times)} state samples in {args.episode}.")
 
 
 if __name__ == "__main__":

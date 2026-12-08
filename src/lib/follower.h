@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -13,6 +14,7 @@
 
 #include "follower_gripper.h"
 #include "follower_udp_handler.h"
+#include "policy_command_receiver.h"
 #include "teleop_config_loader.h"
 
 template <size_t DOF>
@@ -30,6 +32,7 @@ public:
 
     Output<jt_type> wamJTOutput;
     Output<jp_type> theirJPOutput;
+    Output<jp_type> policyJPOutput;
 
     Follower(barrett::systems::ExecutionManager* em, FollowerGripper* gripper,
              const TeleopConfig& config, const std::string& sysName = "Follower")
@@ -37,9 +40,12 @@ public:
           wamJPIn(this), wamJVIn(this), wamTPIn(this), dyngravcompTorqueIn(this),
           wamGravIn(this), wamDynIn(this), filteredEnvironmentTorqueIn(this),
           wamJTOutput(this, &jtOutputValue), theirJPOutput(this, &theirJPOutputValue),
+          policyJPOutput(this, &policyJPOutputValue),
           mapping(config.sync_mapping), gripper(gripper),
           teleop(config.network.leader_host, config.network.teleop_recv, config.network.teleop_send),
-          telemetry(config.network.telemetry_host, config.network.telemetry_port) {
+          telemetry(config.network.telemetry_host, config.network.telemetry_port),
+          policy_config(config.policy), policy_commands(config.policy.command_port),
+          policy_telemetry("127.0.0.1", config.policy.state_port) {
         if (em != nullptr) {
             em->startManaging(*this);
         }
@@ -71,6 +77,41 @@ public:
         gripper_target.store(GripperCommand::idle);
     }
 
+    bool armPolicy() {
+        BARRETT_SCOPED_LOCK(this->getEmMutex());
+        if (isLinked() || !wamJPIn.valueDefined() || !policyPositionAllowed(wamJPIn.getValue().data())) {
+            return false;
+        }
+        policy_target = wamJPIn.getValue();
+        policyJPOutputValue->setData(&policy_target);
+        policy_session = monotonicNs(std::chrono::steady_clock::now());
+        policy_reference_time = policy_command_time = policy_session;
+        return true;
+    }
+
+    bool disarmPolicy() {
+        BARRETT_SCOPED_LOCK(this->getEmMutex());
+        if (!policy_session) {
+            return false;
+        }
+        holdPolicyPosition(wamJPIn.getValue());
+        return true;
+    }
+
+    boost::optional<jp_type> policyStartPosition() {
+        const auto start = policy_commands.latestStart();
+        const uint64_t now = monotonicNs(std::chrono::steady_clock::now());
+        const uint64_t timeout = uint64_t(policy_config.timeout_ms) * 1000000;
+        BARRETT_SCOPED_LOCK(this->getEmMutex());
+        if (isLinked() || policy_session || !start || now - start->state_time_ns >= timeout ||
+            !policyPositionAllowed(start->position)) {
+            return boost::none;
+        }
+        jp_type position;
+        std::copy_n(start->position, DOF, position.data());
+        return position;
+    }
+
 protected:
     void operate() override {
         const auto started = std::chrono::steady_clock::now();
@@ -81,8 +122,7 @@ protected:
         const auto& dynamics = wamDynIn.getValue();
 
         const auto peer = teleop.getLatestTeleopReceived();
-        const uint64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t now_ns = monotonicNs(std::chrono::steady_clock::now());
         if (peer && teleopSampleIsFresh(peer->timestamp, now_ns)) {
             for (size_t joint = 0; joint < DOF; ++joint) {
                 const double scale = mapping.scales[joint];
@@ -128,8 +168,10 @@ protected:
 
         const auto& position = boost::get<0>(pose);
         const auto& orientation = boost::get<1>(pose);
-        const uint64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            started.time_since_epoch()).count();
+        const uint64_t timestamp = monotonicNs(started);
+        if (policy_session) {
+            updatePolicyReference(jp, now_ns);
+        }
         {
             std::unique_lock<std::mutex> lock(gripper_feedback_mutex, std::try_to_lock);
             if (lock.owns_lock()) {
@@ -152,10 +194,82 @@ protected:
                           grip.valid ? 1.0 : 0.0, grip.current_a,
                           static_cast<double>(grip.object_status), static_cast<double>(grip.fault)};
         telemetry.send(packet);
+        // The policy copy uses the existing decoder, with metadata in the two time slots.
+        packet.reserved_time[0] = timestamp;
+        packet.reserved_time[1] = policy_session;
+        policy_telemetry.send(packet);
     }
 
 private:
     DISALLOW_COPY_AND_ASSIGN(Follower);
+
+    static uint64_t monotonicNs(std::chrono::steady_clock::time_point time) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+    }
+
+    bool policyPositionAllowed(const double* position) const {
+        for (size_t joint = 0; joint < DOF; ++joint) {
+            if (!std::isfinite(position[joint]) || position[joint] < policy_config.min_joint_rad[joint] ||
+                position[joint] > policy_config.max_joint_rad[joint]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void holdPolicyPosition(const jp_type& measured) {
+        if (policyPositionAllowed(measured.data())) {
+            policy_target = measured;
+        }
+        policy_session = 0;
+    }
+
+    void advancePolicyReference(uint64_t now) {
+        const double dt = std::min(0.02, (now - policy_reference_time) * 1e-9);
+        policy_reference_time = now;
+        if (policy_command_time == policy_session) {
+            return;
+        }
+
+        const double alpha = std::min(1.0, double(now - policy_segment_time) / policy_segment_duration);
+        const jp_type reference = policy_segment_start + alpha * (policy_requested - policy_segment_start);
+        const double limit = policy_config.max_speed_rad_s * dt;
+        for (size_t joint = 0; joint < DOF; ++joint) {
+            const double delta = reference[joint] - policy_target[joint];
+            policy_target[joint] += std::max(-limit, std::min(limit, delta));
+        }
+    }
+
+    void updatePolicyReference(const jp_type& measured, uint64_t now) {
+        const uint64_t timeout = uint64_t(policy_config.timeout_ms) * 1000000;
+        if (!policyPositionAllowed(measured.data()) || now - policy_command_time >= timeout ||
+            (policy_target - measured).cwiseAbs().maxCoeff() > policy_config.max_error_rad) {
+            holdPolicyPosition(measured);
+            return;
+        }
+        advancePolicyReference(now);
+
+        const auto command = policy_commands.latest();
+        if (command && command->session == policy_session && command->state_time_ns > policy_command_time &&
+            command->state_time_ns <= now && now - command->state_time_ns < timeout) {
+            if (!policyPositionAllowed(command->position)) {
+                holdPolicyPosition(measured);
+                return;
+            }
+            for (size_t joint = 0; joint < DOF; ++joint) {
+                if (std::abs(command->position[joint] - measured[joint]) > policy_config.max_error_rad) {
+                    holdPolicyPosition(measured);
+                    return;
+                }
+                policy_requested[joint] = command->position[joint];
+            }
+            // Start from the applied reference to keep retargeting continuous when packets arrive early.
+            policy_segment_start = policy_target;
+            policy_segment_time = now;
+            policy_segment_duration = command->state_time_ns - policy_command_time;
+            policy_command_time = command->state_time_ns;
+        }
+    }
 
     void pollGripper() {
         GripperCommand last_command = GripperCommand::idle;
@@ -187,6 +301,7 @@ private:
 
     typename Output<jt_type>::Value* jtOutputValue;
     typename Output<jp_type>::Value* theirJPOutputValue;
+    typename Output<jp_type>::Value* policyJPOutputValue;
     jp_type theirJp{0.0};
     jt_type control{0.0};
     JointTelemetry<DOF> leader_joints{};
@@ -195,6 +310,17 @@ private:
     FollowerGripper* gripper;
     FollowerUDPHandler<DOF> teleop;
     TelemetrySender<DOF> telemetry;
+    PolicyConfig policy_config;
+    PolicyCommandReceiver policy_commands;
+    TelemetrySender<DOF> policy_telemetry;
+    jp_type policy_target{0.0};
+    jp_type policy_requested{0.0};
+    jp_type policy_segment_start{0.0};
+    uint64_t policy_segment_time = 0;
+    uint64_t policy_segment_duration = 0;
+    uint64_t policy_session = 0;
+    uint64_t policy_reference_time = 0;
+    uint64_t policy_command_time = 0;
     std::atomic<bool> linked{false};
     std::atomic<bool> io_running{false};
     std::atomic<GripperCommand> gripper_target{GripperCommand::idle};

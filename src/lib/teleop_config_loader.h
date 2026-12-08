@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <cmath>
 #include <vector>
 #include <string>
 #include <yaml-cpp/yaml.h>
@@ -36,11 +38,22 @@ struct GripperConfig {
     int force;
 };
 
+struct PolicyConfig {
+    int state_port = 6556;
+    int command_port = 6555;
+    int timeout_ms = 100;
+    double max_speed_rad_s = 0.5;
+    double max_error_rad = 0.15;
+    std::array<double, 7> min_joint_rad{{-2.6, -2.0, -2.8, -0.9, -4.76, -1.6, -3.0}};
+    std::array<double, 7> max_joint_rad{{2.6, 2.0, 2.8, 3.1, 1.24, 1.6, 3.0}};
+};
+
 struct TeleopConfig {
     NetworkConfig network;
     SyncMapping sync_mapping;
     RobotTeleopConfig leader, follower;
     GripperConfig gripper;
+    PolicyConfig policy;
 };
 
 namespace YAML {
@@ -115,6 +128,17 @@ template<> struct convert<TeleopConfig> {
         c.leader = node["leader"].as<RobotTeleopConfig>();
         c.follower = node["follower"].as<RobotTeleopConfig>();
         c.gripper = node["gripper"].as<GripperConfig>();
+        const auto policy = node["policy"];
+        if (policy) {
+            auto& p = c.policy;
+            p.state_port = policy["state_port"].as<int>(p.state_port);
+            p.command_port = policy["command_port"].as<int>(p.command_port);
+            p.timeout_ms = policy["timeout_ms"].as<int>(p.timeout_ms);
+            p.max_speed_rad_s = policy["max_speed_rad_s"].as<double>(p.max_speed_rad_s);
+            p.max_error_rad = policy["max_error_rad"].as<double>(p.max_error_rad);
+            p.min_joint_rad = policy["min_joint_rad"].as<std::array<double, 7>>(p.min_joint_rad);
+            p.max_joint_rad = policy["max_joint_rad"].as<std::array<double, 7>>(p.max_joint_rad);
+        }
         return true;
     }
 };

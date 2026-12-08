@@ -8,6 +8,17 @@ network:
   telemetry_host: "127.0.0.1"
   telemetry_port: 6554
 
+policy:
+  # Local Python runner ports. The recorder uses network.telemetry_port.
+  state_port: 6556
+  command_port: 6555
+  timeout_ms: 100
+  max_speed_rad_s: 0.5
+  max_error_rad: 0.15
+  # WAM User's Manual, table 6. Narrow to the task's operating range if needed.
+  min_joint_rad: [-2.6, -2.0, -2.8, -0.9, -4.76, -1.6, -3.0]
+  max_joint_rad: [ 2.6,  2.0,  2.8,  3.1,  1.24,  1.6,  3.0]
+
 sync_mapping:
   scales:  [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
   offsets: [0, 0.0,  0.0,  0.0, 0, 0, 0]

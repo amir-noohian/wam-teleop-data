@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record two WAMs and a camera to one demonstration directory."""
+"""Record two WAMs and an optional camera to one demonstration directory."""
 
 import argparse
 import csv
@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import wam_packet
 from alignment import write_alignment
+from joystick import RecordJoystick
 
 
 FLIR_FRAME_HEADER = struct.Struct("<QII")
@@ -117,19 +118,21 @@ class Camera:
 def timing(stamps):
     return {
         "samples": len(stamps),
-        "first_t_ns": stamps[0],
-        "last_t_ns": stamps[-1],
-        "max_gap_ns": max(b - a for a, b in zip(stamps, stamps[1:])),
+        "first_t_ns": stamps[0] if stamps else None,
+        "last_t_ns": stamps[-1] if stamps else None,
+        "max_gap_ns": max((b - a for a, b in zip(stamps, stamps[1:])), default=None),
     }
 
 
 class Episode:
-    def __init__(self, args, drops_at_start):
+    def __init__(self, args, camera):
         self.started_utc = datetime.now(timezone.utc)
         self.name = self.started_utc.strftime("episode_%Y%m%dT%H%M%S_") + uuid4().hex[:8]
         self.path = args.output / (self.name + ".partial")
         self.path.mkdir(parents=True)
-        (self.path / "images").mkdir()
+        self.camera_enabled = camera is not None
+        if self.camera_enabled:
+            (self.path / "images").mkdir()
         self.file = (self.path / "state.csv").open("w", newline="")
         self.writer = csv.writer(self.file)
         self.writer.writerow(("t_ns", *wam_packet.COLUMNS))
@@ -139,7 +142,7 @@ class Episode:
         self.start_ns = time.monotonic_ns()
         self.state_times = []
         self.frame_times = []
-        self.camera_drops_at_start = drops_at_start
+        self.camera_drops_at_start = camera.dropped if self.camera_enabled else 0
         self.rejected_packets = 0
 
     def state(self, stamp, values):
@@ -156,9 +159,11 @@ class Episode:
         self.frame_writer.writerow((t_ns, path, *shape))
         self.frame_times.append(t_ns)
 
-    def save(self, args, sender, drops, stop_ns):
-        if len(self.state_times) < 2 or len(self.frame_times) < 2:
-            raise ValueError("capture at least two camera frames and two state packets")
+    def save(self, args, sender, camera, stop_ns):
+        if len(self.state_times) < 2:
+            raise ValueError("capture at least two state packets")
+        if self.camera_enabled and len(self.frame_times) < 2:
+            raise ValueError("capture at least two camera frames")
         metadata = {
             "task": args.task,
             "started_utc": self.started_utc.isoformat(),
@@ -174,9 +179,10 @@ class Episode:
             },
             "camera": {
                 **timing(self.frame_times),
-                "device": args.camera,
-                "backend": getattr(args, "camera_backend", "v4l2"),
-                "queue_drops_observed": drops - self.camera_drops_at_start,
+                "enabled": self.camera_enabled,
+                "device": args.camera if self.camera_enabled else None,
+                "backend": getattr(args, "camera_backend", "v4l2") if self.camera_enabled else None,
+                "queue_drops_observed": camera.dropped - self.camera_drops_at_start if self.camera_enabled else 0,
                 "match_limit_ns": round(args.max_skew_ms * 1e6),
             },
         }
@@ -184,11 +190,10 @@ class Episode:
         self.close()
         destination = self.path.with_name(self.name)
         self.path.rename(destination)
-        print(
-            f"Saved {destination} with {len(self.state_times)} state samples, "
-            f"{len(self.frame_times)} images, {matched} matched",
-            flush=True,
-        )
+        summary = f"Saved {destination} with {len(self.state_times)} state samples"
+        if self.camera_enabled:
+            summary += f", {len(self.frame_times)} images, {matched} matched"
+        print(summary, flush=True)
 
     def close(self):
         self.file.close()
@@ -199,28 +204,39 @@ class Episode:
         shutil.rmtree(self.path)
 
 
-def collect(args, udp, camera, stop):
+def collect(args, udp, camera, stop, joystick=None):
     episode = None
     state_stamp = frame_stamp = 0
     sender = None
-    camera.thread.start()
-    print("Waiting for telemetry and camera. r + Enter to record, s to save, d to discard, q to quit.", flush=True)
+    streams = "telemetry"
+    if camera is not None:
+        camera.thread.start()
+        streams += " and camera"
+    print(f"Waiting for {streams}. r + Enter to record, s to save, d to discard, q to quit.", flush=True)
     pending = bytearray()
+    stdin = sys.stdin
     try:
         while not stop.is_set():
-            if camera.error is not None:
-                raise RuntimeError(f"camera capture failed: {camera.error}")
+            if camera is not None:
+                if camera.error is not None:
+                    raise RuntimeError(f"camera capture failed: {camera.error}")
 
-            for _ in range(camera.frames.maxsize):
-                try:
-                    frame = camera.frames.get_nowait()
-                except Empty:
-                    break
-                frame_stamp = frame[0]
-                if episode is not None:
-                    episode.frame(*frame)
+                for _ in range(camera.frames.maxsize):
+                    try:
+                        frame = camera.frames.get_nowait()
+                    except Empty:
+                        break
+                    frame_stamp = frame[0]
+                    if episode is not None:
+                        episode.frame(*frame)
 
-            ready, _, _ = select.select([udp, sys.stdin], [], [], 0.01)
+            readers = [udp]
+            if stdin is not None:
+                readers.append(stdin)
+            joystick_fd = joystick.connect() if joystick is not None else None
+            if joystick_fd is not None:
+                readers.append(joystick_fd)
+            ready, _, _ = select.select(readers, [], [], 0.01)
             if udp in ready:
                 datagram, address = udp.recvfrom(wam_packet.PACKET.size + 1)
                 stamp = time.monotonic_ns()
@@ -239,29 +255,37 @@ def collect(args, udp, camera, stop):
                         if episode is not None:
                             episode.state(stamp, values)
 
-            if sys.stdin not in ready:
-                continue
-            chunk = os.read(sys.stdin.fileno(), 4096)
-            if not chunk:
-                return
-            pending.extend(chunk)
-            while b"\n" in pending:
-                line, _, pending = pending.partition(b"\n")
-                command = line.strip().lower()
+            commands = []
+            if joystick_fd in ready:
+                commands.extend([b"toggle"] * joystick.read_presses())
+            if stdin in ready:
+                chunk = os.read(stdin.fileno(), 4096)
+                if not chunk:
+                    if joystick is None:
+                        return
+                    stdin = None
+                pending.extend(chunk)
+                while b"\n" in pending:
+                    line, _, pending = pending.partition(b"\n")
+                    commands.append(line.strip().lower())
+
+            for command in commands:
+                if command == b"toggle":
+                    command = b"r" if episode is None else b"s"
                 if command == b"q":
                     return
                 if command == b"r" and episode is None:
                     now = time.monotonic_ns()
                     if not state_stamp or now - state_stamp > 1_000_000_000:
                         print("Waiting for a valid WAM state packet.", flush=True)
-                    elif not frame_stamp or now - frame_stamp > 1_000_000_000:
+                    elif camera is not None and (not frame_stamp or now - frame_stamp > 1_000_000_000):
                         print("Waiting for a camera frame.", flush=True)
                     else:
-                        episode = Episode(args, camera.dropped)
+                        episode = Episode(args, camera)
                         print(f"Recording {episode.name}.", flush=True)
                 elif command == b"s" and episode is not None:
                     try:
-                        episode.save(args, sender, camera.dropped, time.monotonic_ns())
+                        episode.save(args, sender, camera, time.monotonic_ns())
                     except ValueError as exc:
                         print(f"Still recording. Cannot save yet: {exc}.", flush=True)
                     else:
@@ -273,7 +297,10 @@ def collect(args, udp, camera, stop):
                 elif command:
                     print("Use r to start, s to save, d to discard, or q to quit.", flush=True)
     finally:
-        camera.shutdown()
+        if joystick is not None:
+            joystick.close()
+        if camera is not None:
+            camera.shutdown()
         if episode is not None:
             episode.close()
             print(f"Unfinished capture retained at {episode.path}", file=sys.stderr)
@@ -283,6 +310,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", required=True, help="task label stored with each demonstration")
     parser.add_argument("--output", type=Path, default=Path("episodes"), help="episode directory")
+    parser.add_argument("--no-camera", action="store_true", help="record robot state without opening a camera")
     parser.add_argument("--camera-backend", choices=("v4l2", "flir"), default="v4l2")
     parser.add_argument("--camera", help="V4L2 device path, or FLIR serial number (default: auto for FLIR)")
     parser.add_argument("--flir-executable", type=Path,
@@ -291,12 +319,14 @@ def main():
     parser.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1", help="local IPv4 address")
     parser.add_argument("--port", type=int, default=6554, help="network.telemetry_port in teleop_config.yaml")
     parser.add_argument("--sender", type=ipaddress.IPv4Address, help="expected telemetry sender IPv4 address")
+    parser.add_argument("--joystick", help="local Linux joystick device, such as /dev/input/js0")
+    parser.add_argument("--record-button", type=int, help="joystick button number; omit to learn from a press")
     parser.add_argument("--max-skew-ms", type=float, default=20.0,
                         help="maximum age of a state sample matched to a camera frame")
     args = parser.parse_args()
-    if args.camera is None:
+    if not args.no_camera and args.camera is None:
         args.camera = "auto" if args.camera_backend == "flir" else "/dev/video0"
-    if args.camera_backend == "flir":
+    if not args.no_camera and args.camera_backend == "flir":
         args.flir_executable = args.flir_executable.resolve()
         if not os.access(args.flir_executable, os.X_OK):
             parser.error(f"build flir_capture with the Spinnaker SDK or set --flir-executable ({args.flir_executable})")
@@ -306,6 +336,8 @@ def main():
         parser.error("--port must be between 1 and 65535")
     if not math.isfinite(args.max_skew_ms) or args.max_skew_ms <= 0:
         parser.error("--max-skew-ms must be finite and positive")
+    if args.record_button is not None and (not args.joystick or not 0 <= args.record_button <= 255):
+        parser.error("--record-button requires --joystick and a number from 0 to 255")
     args.bind = str(args.bind)
     args.sender = str(args.sender) if args.sender is not None else None
 
@@ -316,15 +348,19 @@ def main():
 
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
-    try:
-        import cv2
-    except ImportError:
-        parser.exit(1, "OpenCV is required. Install python3-opencv or opencv-python-headless.\n")
+    camera = None
+    if not args.no_camera:
+        try:
+            import cv2
+        except ImportError:
+            parser.exit(1, "OpenCV is required for camera recording. Install python3-opencv or opencv-python-headless.\n")
+        camera = Camera(cv2, args.camera, args.camera_backend, args.flir_executable)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
             udp.bind((args.bind, args.port))
-            collect(args, udp, Camera(cv2, args.camera, args.camera_backend, args.flir_executable), stop)
+            joystick = RecordJoystick(args.joystick, args.record_button) if args.joystick else None
+            collect(args, udp, camera, stop, joystick)
     except (OSError, RuntimeError) as exc:
         parser.exit(1, f"Recording failed: {exc}\n")
 

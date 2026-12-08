@@ -13,6 +13,7 @@
 #include <barrett/systems/tool_torque_to_joint_torques.h>
 #include <iostream>
 #include <libconfig.h++>
+#include <stdexcept>
 #include <string>
 
 #include <boost/thread.hpp>
@@ -36,6 +37,26 @@
 using namespace barrett;
 using detail::waitForEnter;
 
+static void validate_policy_config(const TeleopConfig& config) {
+    const auto& p = config.policy;
+    const std::array<int, 5> ports{{p.state_port, p.command_port, config.network.telemetry_port,
+                                   config.network.teleop_send, config.network.teleop_recv}};
+    const auto valid_port = [&](int port) {
+        return port >= 1 && port <= 65535 && std::count(ports.begin(), ports.end(), port) == 1;
+    };
+    if (!valid_port(p.state_port) || !valid_port(p.command_port) || p.timeout_ms <= 0 ||
+        !std::isfinite(p.max_speed_rad_s) || p.max_speed_rad_s <= 0 ||
+        !std::isfinite(p.max_error_rad) || p.max_error_rad <= 0) {
+        throw std::invalid_argument("Policy needs two unused UDP ports and positive speed, error and timeout limits");
+    }
+    for (size_t joint = 0; joint < p.min_joint_rad.size(); ++joint) {
+        if (!std::isfinite(p.min_joint_rad[joint]) || !std::isfinite(p.max_joint_rad[joint]) ||
+            p.min_joint_rad[joint] >= p.max_joint_rad[joint]) {
+            throw std::invalid_argument("Invalid policy joint position limits");
+        }
+    }
+}
+
 bool validate_args(int argc, char** argv) {
     const std::string config_dir = get_teleop_config_directory();
     if (config_dir.empty()) {
@@ -44,9 +65,10 @@ bool validate_args(int argc, char** argv) {
 
     try {
         TeleopConfig config = load_teleop_config(config_dir);
+        validate_policy_config(config);
         print_follower_banner(config);
-    } catch (...) {
-        printf("ERROR: could not print follower config... exiting\n.");
+    } catch (const std::exception& error) {
+        std::cerr << "Follower configuration failed: " << error.what() << '\n';
         return false;
     }
     return true;
@@ -165,10 +187,13 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
 
     while (going) {
         printf(">>> ");
-        std::getline(std::cin, line);
+        if (!std::getline(std::cin, line)) {
+            break;
+        }
 
-        switch (line[0]) {
+        switch (line.empty() ? '\0' : line.front()) {
         case 'l':
+            follower.disarmPolicy();
             if (follower.isLinked()) {
                 follower.unlink();
                 printf("unlinked");
@@ -189,6 +214,52 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
                 }
             }
 
+            break;
+
+        case 'h':
+            if (follower.isLinked()) {
+                printf("Unlink before moving to the sync pose.\n");
+            } else {
+                follower.disarmPolicy();
+                wam.moveTo(SYNC_POS, true);
+            }
+            break;
+
+        case 'g': {
+            if (pm.getSafetyModule()->getMode() != SafetyModule::ACTIVE) {
+                printf("Set the safety pendant to Active before moving to the policy start.\n");
+                break;
+            }
+            const auto start = follower.policyStartPosition();
+            if (!start) {
+                printf("Start pose unavailable. Check that the Python runner is running, the pose is within "
+                       "policy limits, and the follower is disarmed and unlinked.\n");
+                break;
+            }
+            const jp_type current = wam.getJointPositions();
+            if (!current.allFinite()) {
+                printf("Current joint position is unavailable.\n");
+                break;
+            }
+            if ((current - *start).cwiseAbs().maxCoeff() > 0.001) {
+                printf("Moving to the recorded policy start pose.\n");
+                wam.moveTo(current, *start, true, std::min(0.5, config.policy.max_speed_rad_s), 0.5);
+            }
+            printf("Start-pose move complete. Press 'p' to arm the policy.\n");
+            break;
+        }
+
+        case 'p':
+            if (follower.disarmPolicy()) {
+                printf("Policy disarmed. Holding the current joint position.\n");
+            } else if (pm.getSafetyModule()->getMode() != SafetyModule::ACTIVE) {
+                printf("Set the safety pendant to Active before arming the policy.\n");
+            } else if (follower.armPolicy()) {
+                wam.trackReferenceSignal(follower.policyJPOutput);
+                printf("Policy armed. Waiting for local joint targets.\n");
+            } else {
+                printf("Could not arm policy. Check teleop link and policy joint limits.\n");
+            }
             break;
 
         case 't':
@@ -252,6 +323,9 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
         default:
             printf("\n");
             printf("    'l'  start/stop teleop linking. press enter for both robots after they are in linking position\n");
+            printf("    'h'  move the follower to its configured sync pose\n");
+            printf("    'g'  move the follower to the recorded start pose from the Python policy\n");
+            printf("    'p'  arm/disarm the local Python policy\n");
             printf("    't'  tune control gains\n");
             printf("    'x'  exit\n");
             printf("\n");
@@ -261,6 +335,7 @@ template <size_t DOF> int wam_main(int argc, char **argv, ProductManager &pm, sy
     }
 
     follower.unlink();
+    follower.disarmPolicy();
 
     pm.getSafetyModule()->waitForMode(SafetyModule::IDLE);
 

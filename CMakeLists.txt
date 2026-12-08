@@ -41,7 +41,8 @@ if(BUILD_LEADER)
   install(TARGETS leader RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
-add_executable(follower src/follower.cpp src/lib/follower_udp_handler.cpp src/lib/follower_gripper.cpp)
+add_executable(follower src/follower.cpp src/lib/follower_udp_handler.cpp
+  src/lib/follower_gripper.cpp src/lib/policy_command_receiver.cpp)
 target_link_libraries(follower PRIVATE wam_teleop_common gripper::gripper)
 install(TARGETS follower RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES config/teleop_config.yaml DESTINATION ${CMAKE_INSTALL_DATADIR}/wam_teleop/config)

@@ -5,7 +5,9 @@ const plot = { left: 54, right: 14, top: 12, bottom: 34 };
 const palette = { blue: "#75c5ff", amber: "#ffc877", grid: "#2a3949", text: "#abbccc" };
 const counts = new Intl.NumberFormat();
 let episode;
-let frameIndex = 0;
+let playbackTimes;
+let hasCamera;
+let playbackIndex = 0;
 let playing = false;
 let animation;
 let playStart;
@@ -14,13 +16,12 @@ let lastPaint;
 const seconds = (value) => value.toFixed(2) + " s";
 const readable = (value, precision = 3) => value == null ? "—" : value.toFixed(precision);
 
-function latestFrameAt(time) {
-  const times = episode.frameTime;
+function latestSampleAt(time) {
   let low = 0;
-  let high = times.length;
+  let high = playbackTimes.length;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    if (times[middle] <= time) low = middle + 1;
+    if (playbackTimes[middle] <= time) low = middle + 1;
     else high = middle;
   }
   return low - 1;
@@ -128,21 +129,21 @@ function markTime() {
   for (const id of ["arms", "gripper"]) {
     const canvas = element(id);
     const width = canvas.clientWidth - plot.left - plot.right;
-    const left = plot.left + episode.frameTime[frameIndex] / episode.duration * width;
+    const left = plot.left + playbackTimes[playbackIndex] / episode.duration * width;
     canvas.nextElementSibling.style.left = left + "px";
   }
 }
 
 function showReadings() {
-  const match = episode.matches[frameIndex];
-  if (match === null) {
+  const match = hasCamera ? episode.matches[playbackIndex] : null;
+  if (hasCamera && match === null) {
     element("alignment").textContent = "No matched WAM sample";
     element("armValues").textContent = "—";
     element("gripperValues").textContent = "—";
     return;
   }
-  const [row, age] = match;
-  element("alignment").textContent = "State age " + age.toFixed(2) + " ms";
+  const row = hasCamera ? match[0] : playbackIndex;
+  if (hasCamera) element("alignment").textContent = "State age " + match[1].toFixed(2) + " ms";
   const [leader, follower] = armSeries();
   const units = element("signal").value === "jp" ? " rad" : " rad/s";
   element("armValues").textContent = "Leader " + readable(leader[row]) + units +
@@ -158,16 +159,18 @@ function showReadings() {
     (fault != null && fault >= 0 ? "  ·  Fault " + fault : "");
 }
 
-function showFrame(index) {
-  frameIndex = Math.max(0, Math.min(index, episode.frameTime.length - 1));
-  element("imageStatus").textContent = "";
-  element("camera").src = "/frame/" + frameIndex + ".jpg";
-  element("timeline").value = frameIndex;
-  element("previous").disabled = frameIndex === 0;
-  element("next").disabled = frameIndex === episode.frameTime.length - 1;
-  element("frameNumber").textContent = "Frame " + counts.format(frameIndex + 1) +
-    " of " + counts.format(episode.frameTime.length);
-  element("timecode").textContent = seconds(episode.frameTime[frameIndex]) + " / " + seconds(episode.duration);
+function showSample(index) {
+  playbackIndex = Math.max(0, Math.min(index, playbackTimes.length - 1));
+  if (hasCamera) {
+    element("imageStatus").textContent = "";
+    element("camera").src = "/frame/" + playbackIndex + ".jpg";
+  }
+  element("timeline").value = playbackIndex;
+  element("previous").disabled = playbackIndex === 0;
+  element("next").disabled = playbackIndex === playbackTimes.length - 1;
+  element("sampleNumber").textContent = (hasCamera ? "Frame " : "Sample ") + counts.format(playbackIndex + 1) +
+    " of " + counts.format(playbackTimes.length);
+  element("timecode").textContent = seconds(playbackTimes[playbackIndex]) + " / " + seconds(episode.duration);
   markTime();
   showReadings();
 }
@@ -180,22 +183,22 @@ function pause() {
 
 function tick(now) {
   const target = playStart.time + (now - playStart.wall) / 1000;
-  if (target >= episode.frameTime[episode.frameTime.length - 1]) {
-    showFrame(episode.frameTime.length - 1);
+  if (target >= playbackTimes[playbackTimes.length - 1]) {
+    showSample(playbackTimes.length - 1);
     pause();
     return;
   }
   if (now - lastPaint >= 65) {
-    const frame = latestFrameAt(target);
-    if (frame !== frameIndex) showFrame(frame);
+    const sample = latestSampleAt(target);
+    if (sample !== playbackIndex) showSample(sample);
     lastPaint = now;
   }
   animation = requestAnimationFrame(tick);
 }
 
-function chooseFrame(index) {
+function chooseSample(index) {
   pause();
-  showFrame(index);
+  showSample(index);
 }
 
 function redraw() {
@@ -213,6 +216,8 @@ async function start() {
   const response = await fetch("/episode.json");
   if (!response.ok) throw new Error("Could not load episode data");
   episode = await response.json();
+  hasCamera = episode.frameTime.length > 0;
+  playbackTimes = hasCamera ? episode.frameTime : episode.stateTime;
 
   let largestMotion = -Infinity;
   for (let joint = 1; joint <= 7; joint++) {
@@ -226,28 +231,38 @@ async function start() {
   element("episodeName").textContent = episode.name;
   element("duration").textContent = seconds(episode.duration);
   element("samples").textContent = counts.format(episode.stateTime.length);
-  element("matches").textContent = counts.format(episode.matchedCount) +
-    " / " + counts.format(episode.frameTime.length);
-  element("skew").textContent = episode.maxSkew == null ? "—" : episode.maxSkew.toFixed(2) + " ms";
+  if (hasCamera) {
+    element("matches").textContent = counts.format(episode.matchedCount) +
+      " / " + counts.format(episode.frameTime.length);
+    element("skew").textContent = episode.maxSkew == null ? "—" : episode.maxSkew.toFixed(2) + " ms";
+  } else {
+    element("frameStats").hidden = true;
+    element("skewStats").hidden = true;
+    element("cameraScreen").hidden = true;
+    element("viewer").classList.add("state-only");
+    element("previous").setAttribute("aria-label", "Previous state sample");
+    element("next").setAttribute("aria-label", "Next state sample");
+    element("timeline").setAttribute("aria-label", "State sample");
+  }
   element("stats").hidden = false;
   element("viewer").hidden = false;
   element("status").hidden = true;
 
   const timeline = element("timeline");
-  timeline.max = episode.frameTime.length - 1;
-  timeline.addEventListener("input", () => chooseFrame(Number(timeline.value)));
+  timeline.max = playbackTimes.length - 1;
+  timeline.addEventListener("input", () => chooseSample(Number(timeline.value)));
   element("camera").addEventListener("error", () => {
     element("imageStatus").textContent = "Frame image unavailable";
   });
-  element("previous").addEventListener("click", () => chooseFrame(frameIndex - 1));
-  element("next").addEventListener("click", () => chooseFrame(frameIndex + 1));
+  element("previous").addEventListener("click", () => chooseSample(playbackIndex - 1));
+  element("next").addEventListener("click", () => chooseSample(playbackIndex + 1));
   element("play").addEventListener("click", () => {
     if (playing) {
       pause();
       return;
     }
-    if (frameIndex === episode.frameTime.length - 1) showFrame(0);
-    playStart = { wall: performance.now(), time: episode.frameTime[frameIndex] };
+    if (playbackIndex === playbackTimes.length - 1) showSample(0);
+    playStart = { wall: performance.now(), time: playbackTimes[playbackIndex] };
     lastPaint = 0;
     playing = true;
     element("play").textContent = "Pause";
@@ -259,12 +274,12 @@ async function start() {
       const canvas = element(id);
       const fraction = (event.clientX - canvas.getBoundingClientRect().left - plot.left) /
         (canvas.clientWidth - plot.left - plot.right);
-      const frame = latestFrameAt(fraction * episode.duration);
-      if (frame >= 0) chooseFrame(frame);
+      const sample = latestSampleAt(fraction * episode.duration);
+      if (sample >= 0) chooseSample(sample);
     });
   }
   new ResizeObserver(redraw).observe(element("arms"));
-  showFrame(0);
+  showSample(0);
   redraw();
 }
 

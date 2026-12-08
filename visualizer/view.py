@@ -53,18 +53,21 @@ class Episode:
                 image = (directory / row["image"]).resolve()
                 image.relative_to(directory)
                 self.images.append(image)
-        if not frame_time or not state_time:
-            raise ValueError("episode needs at least one frame and one state sample")
+        if not state_time:
+            raise ValueError("episode needs at least one state sample")
+        if not frame_time and metadata["camera"].get("enabled", True):
+            raise ValueError("camera episode needs at least one frame")
 
         matches = [
             None if index is None else [index, -offset / 1e6]
             for index, offset in frame_matches(frame_time, state_time, metadata["camera"]["match_limit_ns"])
         ]
+        last_frame_time = frame_time[-1] if frame_time else 0
 
         self.payload = json.dumps({
             "name": directory.name,
             "task": metadata.get("task", directory.name),
-            "duration": max(metadata.get("duration_ns", 0), frame_time[-1], state_time[-1]) / 1e9,
+            "duration": max(metadata.get("duration_ns", 0), last_frame_time, state_time[-1]) / 1e9,
             "stateTime": [stamp / 1e9 for stamp in state_time],
             "frameTime": [stamp / 1e9 for stamp in frame_time],
             "state": state,
@@ -154,9 +157,10 @@ def main():
         args.episode = max(candidates, key=lambda path: path.name)
 
     try:
-        import cv2  # Verify the frame-preview dependency before starting the server.
-
         episode = Episode(args.episode.resolve())
+        if episode.images:
+            import cv2  # Verify the frame-preview dependency before starting the server.
+
         handler = partial(ViewerHandler, episode=episode)
         with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
             print(f"Viewing {episode.directory.name} at http://127.0.0.1:{args.port}", flush=True)
